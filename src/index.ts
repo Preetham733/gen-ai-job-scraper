@@ -3,7 +3,7 @@ import * as cron from 'node-cron'
 import { chromium } from 'playwright'
 import { scrapeNaukri } from './scrapers/naukriScraper'
 import { scrapeLinkedIn } from './scrapers/linkedinScraper'
-import { deduplicateJobs, filterQAJobs } from './utils/deduplicator'
+import { deduplicateJobs, filterQAJobs, filterFresherJobs } from './utils/deduplicator'
 import { saveJobsToExcel } from './utils/saveToExcel'
 import { sendTelegramSummary } from './utils/telegramNotifier'
 
@@ -13,12 +13,11 @@ async function runDailyJobScraper(): Promise<void> {
   let browser: any = null
 
   try {
-    console.log('=== TechifyNow Job Scraper Starting ===')
+    console.log('=== Gen AI Job Scraper Starting ===')
     console.log(`Timestamp: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`)
 
     browser = await chromium.launch({
       headless: false,
-      slowMo: 3000,
       args: ['--no-sandbox', '--disable-setuid-sandbox'],
     })
 
@@ -28,9 +27,9 @@ async function runDailyJobScraper(): Promise<void> {
     })
 
     // Run Naukri with its own page
-    const naukриPage = await context.newPage()
-    const naukriResult = await scrapeNaukri(naukриPage)
-    await naukриPage.close()
+    const naukriPage = await context.newPage()
+    const naukriResult = await scrapeNaukri(naukriPage)
+    await naukriPage.close()
 
     // Run LinkedIn with its own page
     const linkedinPage = await context.newPage()
@@ -40,9 +39,16 @@ async function runDailyJobScraper(): Promise<void> {
     const allJobs = [...naukriResult.jobs, ...linkedinResult.jobs]
     console.log(`Total jobs before processing: ${allJobs.length}`)
 
+    // Step 1 — Remove duplicates
     const uniqueJobs = deduplicateJobs(allJobs)
+
+    // Step 2 — Keep only AI related jobs
     const filteredJobs = filterQAJobs(uniqueJobs)
 
+    // Step 3 — Keep only fresher/intern/entry level jobs
+    const fresherJobs = filterFresherJobs(filteredJobs)
+
+    // Step 4 — Sort: Naukri first, then by city
     const sourceRank = (src: string) => src === 'Naukri' ? 0 : 1
     const cityRank = (loc: string) => {
       const l = loc.toLowerCase()
@@ -50,21 +56,21 @@ async function runDailyJobScraper(): Promise<void> {
       if (l.includes('hyderabad')) return 1
       return 2
     }
-    // Sort: Naukri first, then LinkedIn — within each source: Bangalore → Hyderabad → others
-    filteredJobs.sort((a, b) => {
+
+    fresherJobs.sort((a, b) => {
       const srcDiff = sourceRank(a.source) - sourceRank(b.source)
       if (srcDiff !== 0) return srcDiff
       return cityRank(a.location) - cityRank(b.location)
     })
 
-    if (filteredJobs.length === 0) {
-      console.log('No jobs found this run.')
+    if (fresherJobs.length === 0) {
+      console.log('No fresher/intern AI jobs found this run.')
     } else {
-      const filename = await saveJobsToExcel(filteredJobs)
-      await sendTelegramSummary(filteredJobs, allJobs.length)
+      const filename = await saveJobsToExcel(fresherJobs)
+      await sendTelegramSummary(fresherJobs, allJobs.length)
       console.log('=== Scrape Complete ===')
       console.log(`Naukri: ${naukriResult.totalFound} jobs | LinkedIn: ${linkedinResult.totalFound} jobs`)
-      console.log(`After dedup: ${uniqueJobs.length} | After filter: ${filteredJobs.length}`)
+      console.log(`After dedup: ${uniqueJobs.length} | After AI filter: ${filteredJobs.length} | After fresher filter: ${fresherJobs.length}`)
       console.log(`Saved to: ${filename}`)
     }
 
